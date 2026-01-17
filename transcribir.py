@@ -4,13 +4,15 @@ from faster_whisper import WhisperModel
 from tqdm import tqdm
 from dotenv import load_dotenv
 
+# Cargar variables de entorno
 load_dotenv()
 
-# Función que ejecuta cada trabajador
+# --- Función del Trabajador (Worker) ---
 def procesar_video_individual(args):
-    # Desempaquetamos los 4 argumentos ahora (agregamos num_hilos)
+    # Desempaquetamos los 4 argumentos: video, salida, TAMAÑO DEL MODELO, hilos
     ruta_video, carpeta_salida, modelo_size, num_hilos = args
     
+    # Parches para que funcione bien con multiprocessing y librerías de HuggingFace
     os.environ["PATH"] += os.pathsep + os.getcwd()
     os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 
@@ -18,16 +20,17 @@ def procesar_video_individual(args):
     nombre_sin_ext = os.path.splitext(nombre_archivo)[0]
     ruta_final = os.path.join(carpeta_salida, f"{nombre_sin_ext}.txt")
 
+    # Si ya existe el txt, nos lo saltamos
     if os.path.exists(ruta_final):
         return f"⏩ Saltado: {nombre_archivo}"
 
     try:
-        # AQUI ESTÁ EL CAMBIO: Le decimos a la IA cuántos hilos usar
+        # Inicializamos el modelo con el tamaño recibido (modelo_size)
         model = WhisperModel(
-            modelo_size, 
+            modelo_size,        # <--- Aquí usa el modelo dinámico (small, medium, large-v3, etc.)
             device="cpu", 
             compute_type="int8", 
-            cpu_threads=num_hilos  # <--- Control de potencia
+            cpu_threads=num_hilos 
         )
 
         segments, _ = model.transcribe(ruta_video, beam_size=1) 
@@ -39,11 +42,12 @@ def procesar_video_individual(args):
         with open(ruta_final, "w", encoding="utf-8") as f:
             f.write(" ".join(texto_completo))
             
-        return f"✅ Completado: {nombre_archivo}"
+        return f"✅ Completado: {nombre_archivo} (Modelo: {modelo_size})"
 
     except Exception as e:
         return f"❌ Error en {nombre_archivo}: {e}"
 
+# --- Función Principal ---
 def main():
     carpeta_videos = "./videos"
     carpeta_salida = "./transcripciones"
@@ -51,48 +55,62 @@ def main():
     if not os.path.exists(carpeta_salida):
         os.makedirs(carpeta_salida)
 
+    # 1. Lectura de Configuración del .env
     modo = os.getenv("MODO", "UNO").upper()
-    
-    # Leemos la configuración del .env
     max_workers = int(os.getenv("WORKERS", 2))
-    num_hilos = int(os.getenv("HILOS_POR_VIDEO", 4)) # Por defecto 4 si no está en .env
+    num_hilos = int(os.getenv("HILOS_POR_VIDEO", 4))
     
+    # NUEVO: Leemos el tamaño del modelo (por defecto "small" si no se define)
+    modelo_seleccionado = os.getenv("MODEL_SIZE", "small")
+
+    # Buscamos videos
     todos_los_archivos = [f for f in os.listdir(carpeta_videos) if f.endswith(".mp4")]
     
     if not todos_los_archivos:
-        print("No hay videos.")
+        print("⚠️ No se encontraron videos en la carpeta './videos'.")
         return
 
     videos_a_procesar = []
     
+    # 2. Preparación de la cola de trabajo
     if modo == "TODOS":
-        print(f"🚀 MODO TURBO: {len(todos_los_archivos)} videos en cola.")
-        print(f"⚙️ Configuración: {max_workers} videos a la vez | {num_hilos} hilos por video.")
+        print(f"🚀 MODO TURBO ACTIVO")
+        print(f"📂 Videos encontrados: {len(todos_los_archivos)}")
+        print(f"🧠 Modelo IA: {modelo_seleccionado}")  # Confirmación visual
+        print(f"⚙️  Configuración: {max_workers} videos simultáneos | {num_hilos} hilos por video.")
+        print("-" * 50)
         
         for archivo in todos_los_archivos:
             ruta_completa = os.path.join(carpeta_videos, archivo)
-            # Pasamos num_hilos a la lista de argumentos
-            videos_a_procesar.append((ruta_completa, carpeta_salida, "small", num_hilos))
+            # Pasamos 'modelo_seleccionado' a la tupla de argumentos
+            videos_a_procesar.append((ruta_completa, carpeta_salida, modelo_seleccionado, num_hilos))
             
     else: 
-        print("--- Videos disponibles ---")
+        print("--- Selección Manual ---")
         for a in todos_los_archivos:
             print(f" -> {a}")
-        nombre = input("\nNombre del video (con .mp4): ")
+        nombre = input("\nEscribe el nombre del video (con .mp4): ")
         ruta_completa = os.path.join(carpeta_videos, nombre)
         
-        # En modo UNO, forzamos 1 worker, pero usamos los hilos que configuraste
-        videos_a_procesar.append((ruta_completa, carpeta_salida, "small", num_hilos))
+        if not os.path.exists(ruta_completa):
+            print("❌ El archivo no existe.")
+            return
+
+        print(f"🧠 Usando modelo: {modelo_seleccionado}")
+        # En modo UNO forzamos 1 worker, pero pasamos el modelo configurado
+        videos_a_procesar.append((ruta_completa, carpeta_salida, modelo_seleccionado, num_hilos))
+        
         max_workers = 1 
 
-    print("\nIniciando motores... (Esto consumirá CPU al 100%)")
+    print("\nIniciando transcripción... (Puede tardar dependiendo del modelo)")
     
+    # 3. Ejecución Paralela
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
         resultados = list(tqdm(executor.map(procesar_video_individual, videos_a_procesar), 
                                total=len(videos_a_procesar), 
                                unit="video"))
 
-    print("\n--- Resumen ---")
+    print("\n--- Resumen Final ---")
     for res in resultados:
         print(res)
 
